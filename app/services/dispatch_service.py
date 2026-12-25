@@ -67,14 +67,33 @@ def expire_and_requeue_stale_offers(db: Session, r: Redis) -> int:
         .filter(DispatchOffer.status == OfferStatus.PENDING, DispatchOffer.expires_at <= now)
         .all()
     )
-    if not stale:
-        return 0
-
     requeued_orders: set[str] = set()
     for offer in stale:
         offer.status = OfferStatus.EXPIRED
         requeued_orders.add(offer.order_id)
-    db.commit()
+    if stale:
+        db.commit()
+
+    # Recover READY paid unassigned orders with no active PENDING offer
+    if r.llen(DISPATCH_QUEUE_KEY) < 1000:
+        unassigned_ready = (
+            db.query(Order)
+            .filter(Order.status == OrderStatus.READY, Order.is_paid.is_(True), Order.rider_id.is_(None))
+            .limit(50)
+            .all()
+        )
+        for order in unassigned_ready:
+            has_active_offer = (
+                db.query(DispatchOffer)
+                .filter(
+                    DispatchOffer.order_id == order.id,
+                    DispatchOffer.status == OfferStatus.PENDING,
+                    DispatchOffer.expires_at > now,
+                )
+                .first()
+            )
+            if has_active_offer is None:
+                requeued_orders.add(order.id)
 
     for oid in requeued_orders:
         r.lpush(DISPATCH_QUEUE_KEY, oid)
@@ -123,6 +142,9 @@ def accept_offer_atomic(
         if offer.status == OfferStatus.PENDING and offer.expires_at <= now:
             offer.status = OfferStatus.EXPIRED
             db.commit()
+            from app.db.session import get_redis
+
+            get_redis().lpush(DISPATCH_QUEUE_KEY, offer.order_id)
         raise AppError("OFFER_EXPIRED", "Offer is no longer valid or has expired", status_code=409)
 
     order = db.query(Order).filter(Order.id == offer.order_id).with_for_update().first()
@@ -144,6 +166,15 @@ def accept_offer_atomic(
     ).update({"status": OfferStatus.EXPIRED}, synchronize_session=False)
 
     db.commit()
+    db.refresh(order)
+
+    import json
+    from app.db.session import get_redis
+    from app.services.sse_service import build_tracking_snapshot
+
+    snapshot = build_tracking_snapshot(db, order)
+    get_redis().publish(f"order:{order.id}:track", json.dumps(snapshot))
+
     return {
         "offer_id": offer.id,
         "order_id": order.id,

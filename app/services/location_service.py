@@ -46,19 +46,11 @@ def update_rider_location(
         )
         .all()
     )
+    from app.services.sse_service import build_tracking_snapshot
+
     for order in active_orders:
-        r.publish(
-            f"order:{order.id}:track",
-            json.dumps(
-                {
-                    "order_id": order.id,
-                    "status": order.status.value,
-                    "rider_lat": lat,
-                    "rider_lng": lng,
-                    "updated_at": now.isoformat(),
-                }
-            ),
-        )
+        snapshot = build_tracking_snapshot(db, order)
+        r.publish(f"order:{order.id}:track", json.dumps(snapshot))
 
     return {"rider_id": rider.id, "lat": lat, "lng": lng, "last_ping_at": now.isoformat()}
 

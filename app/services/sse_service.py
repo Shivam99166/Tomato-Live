@@ -55,6 +55,7 @@ def build_tracking_snapshot(db: Session, order: Order) -> dict:
         "rider_lat": rider.lat if rider else None,
         "rider_lng": rider.lng if rider else None,
         "eta_minutes": eta,
+        "eta_note": "estimate_without_destination" if order.status == OrderStatus.PICKED_UP else "to_pickup_or_prep",
     }
 
 
@@ -76,7 +77,7 @@ async def stream_order_tracking(request: Request, order_id: str) -> AsyncGenerat
         while True:
             if await request.is_disconnected():
                 break
-            msg = pubsub.get_message(timeout=1.0)
+            msg = await asyncio.to_thread(pubsub.get_message, timeout=1.0)
             if msg and msg.get("type") == "message":
                 yield f"data: {msg['data']}\n\n"
                 try:

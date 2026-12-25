@@ -1,9 +1,13 @@
+import json
+
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
 from app.core.security import Role
 from app.db.models import Order, OrderStatus, Restaurant, Rider
 from app.db.session import get_redis
+from app.services.sse_service import build_tracking_snapshot
 
 DISPATCH_QUEUE_KEY = "dispatch:ready_orders"
 
@@ -24,7 +28,8 @@ def create_order_idempotent(
     total: float,
     idempotency_key: str,
 ) -> Order:
-    existing = db.query(Order).filter(Order.idempotency_key == idempotency_key).first()
+    scoped_key = f"{customer_id}:{idempotency_key}"
+    existing = db.query(Order).filter(Order.idempotency_key == scoped_key).first()
     if existing is not None:
         return existing
 
@@ -38,12 +43,19 @@ def create_order_idempotent(
         status=OrderStatus.PLACED,
         total=total,
         is_paid=False,
-        idempotency_key=idempotency_key,
+        idempotency_key=scoped_key,
     )
     db.add(order)
-    db.commit()
-    db.refresh(order)
-    return order
+    try:
+        db.commit()
+        db.refresh(order)
+        return order
+    except IntegrityError:
+        db.rollback()
+        existing = db.query(Order).filter(Order.idempotency_key == scoped_key).first()
+        if existing is not None:
+            return existing
+        raise
 
 
 def get_order_for_actor(db: Session, order_id: str, actor: dict) -> Order:
@@ -74,9 +86,21 @@ def transition_order_status(
     target_status: OrderStatus,
     actor: dict,
 ) -> Order:
-    order = db.query(Order).filter(Order.id == order_id).first()
+    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
     if order is None:
         raise AppError("ORDER_NOT_FOUND", "Order not found", status_code=404)
+
+    role = actor["role"]
+    if role == Role.CUSTOMER and order.customer_id != actor["id"]:
+        raise AppError("FORBIDDEN", "Not authorized for this customer order", status_code=403)
+    if role == Role.RESTAURANT:
+        rest = db.query(Restaurant).filter(Restaurant.id == order.restaurant_id).first()
+        if not rest or rest.owner_id != actor["id"]:
+            raise AppError("FORBIDDEN", "Not authorized for this restaurant order", status_code=403)
+    if role == Role.RIDER:
+        rider = db.query(Rider).filter(Rider.user_id == actor["id"]).first()
+        if not rider or order.rider_id != rider.id:
+            raise AppError("FORBIDDEN", "Not authorized for this rider order", status_code=403)
 
     if target_status not in LEGAL_TRANSITIONS[order.status]:
         raise AppError(
@@ -85,7 +109,6 @@ def transition_order_status(
             status_code=400,
         )
 
-    role = actor["role"]
     if target_status == OrderStatus.ACCEPTED:
         if role not in (Role.RESTAURANT, Role.ADMIN):
             raise AppError("FORBIDDEN", "Only restaurant or admin can accept orders", status_code=403)
@@ -112,8 +135,11 @@ def transition_order_status(
     db.commit()
     db.refresh(order)
 
+    r = get_redis()
+    snapshot = build_tracking_snapshot(db, order)
+    r.publish(f"order:{order.id}:track", json.dumps(snapshot))
+
     if target_status == OrderStatus.READY:
-        r = get_redis()
         r.lpush(DISPATCH_QUEUE_KEY, order.id)
 
     return order
