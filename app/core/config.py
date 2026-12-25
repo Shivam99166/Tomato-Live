@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     PAYMENT_WEBHOOK_SECRET: str = "whsec_test_secret_change_me"
     ENABLE_EVAL_HOOKS: bool = False
     LLM_API_KEY: str = ""
+    LLM_MODEL: str = ""
 
 
 settings = Settings()
