@@ -47,7 +47,7 @@ Runs `alembic upgrade head`, supervises `app.workers.dispatch_worker` + `uvicorn
 - `JWT_SECRET`, `JWT_ALGORITHM`, `JWT_EXPIRE_MINUTES`
 - `PAYMENT_WEBHOOK_SECRET`
 - `ENABLE_EVAL_HOOKS` (`true` for eval/test actors)
-- `LLM_API_KEY` (optional; deterministic DB-grounded fallback used when unset)
+- `LLM_API_KEY`, `LLM_MODEL` (Groq OpenAI-compatible tool calling; deterministic DB-grounded fallback used when unset)
 
 ---
 
