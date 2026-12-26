@@ -40,21 +40,25 @@ def dispatch_order_once(
         return None
 
     candidates = find_nearest_online_riders(r, restaurant.lat, restaurant.lng, radius_km=radius_km)
-    for rider_id in candidates:
-        if rider_id in tried_rider_ids:
-            continue
-        rider = db.query(Rider).filter(Rider.id == rider_id).first()
-        if rider is not None and rider.active_orders_count < rider.capacity:
-            new_offer = DispatchOffer(
-                order_id=order.id,
-                rider_id=rider.id,
-                status=OfferStatus.PENDING,
-                expires_at=now + timedelta(seconds=OFFER_TTL_SECONDS),
-            )
-            db.add(new_offer)
-            db.commit()
-            db.refresh(new_offer)
-            return new_offer
+    eligible_ids = [rid for rid in candidates if rid not in tried_rider_ids]
+    if eligible_ids:
+        riders_by_id = {
+            rd.id: rd
+            for rd in db.query(Rider).filter(Rider.id.in_(eligible_ids)).all()
+        }
+        for rider_id in eligible_ids:
+            rider = riders_by_id.get(rider_id)
+            if rider is not None and rider.active_orders_count < rider.capacity:
+                new_offer = DispatchOffer(
+                    order_id=order.id,
+                    rider_id=rider.id,
+                    status=OfferStatus.PENDING,
+                    expires_at=now + timedelta(seconds=OFFER_TTL_SECONDS),
+                )
+                db.add(new_offer)
+                db.commit()
+                db.refresh(new_offer)
+                return new_offer
 
     db.commit()
     return None

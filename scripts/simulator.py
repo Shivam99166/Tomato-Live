@@ -1,12 +1,11 @@
 import argparse
+import asyncio
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
 import os
 import random
-import threading
 import time
 import uuid
 
@@ -30,186 +29,245 @@ def _percentile(values: list[float], p: float) -> float:
     return round(s[idx], 3)
 
 
-def run_simulation(
+async def _post_with_retry(
+    client: httpx.AsyncClient,
+    sem: asyncio.Semaphore,
+    url: str,
+    *,
+    headers: dict | None = None,
+    json_body: dict | None = None,
+    content: bytes | None = None,
+    max_retries: int = 3,
+) -> httpx.Response:
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            async with sem:
+                res = await client.post(url, headers=headers, json=json_body, content=content)
+            if res.status_code in (502, 503, 504) and attempt < max_retries - 1:
+                await asyncio.sleep(0.5 * (2**attempt))
+                continue
+            return res
+        except (httpx.RequestError, httpx.TimeoutException) as exc:
+            last_exc = exc
+            if attempt < max_retries - 1:
+                await asyncio.sleep(0.5 * (2**attempt))
+    assert last_exc is not None
+    raise last_exc
+
+
+async def run_simulation(
     base_url: str,
     num_orders: int,
     num_riders: int,
     seed: int,
     concurrency: int,
+    timeout_s: float,
     webhook_secret: str,
 ) -> dict:
     rng = random.Random(seed)
     t_start = time.monotonic()
-    client = httpx.Client(base_url=base_url, timeout=120.0)
+    sem = asyncio.Semaphore(concurrency)
+    limits = httpx.Limits(max_connections=max(20, concurrency * 2), max_keepalive_connections=concurrency)
 
-    actors_res = client.post(
-        "/api/eval/actors",
-        json={
-            "riders": num_riders,
-            "restaurants": 1,
-            "customers": max(1, min(20, num_orders)),
-            "near": {"lat": 12.9716, "lng": 77.5946},
-            "rider_capacity": 2,
-        },
-    )
-    actors_res.raise_for_status()
-    actors = actors_res.json()
-    riders = actors["riders"]
-    rest = actors["restaurants"][0]
-    customers = actors["customers"]
-
-    # Track initial positions
-    rider_pos = {
-        rd["id"]: [12.9716 + rng.uniform(-0.01, 0.01), 77.5946 + rng.uniform(-0.01, 0.01)]
-        for rd in riders
-    }
-
-    stop_pings = threading.Event()
-    errors: list[str] = []
-    err_lock = threading.Lock()
-
-    def _ping_all_riders() -> None:
-        with httpx.Client(base_url=base_url, timeout=15.0) as ping_client:
-            while not stop_pings.is_set():
-                for rd in riders:
-                    if stop_pings.is_set():
-                        break
-                    lat, lng = rider_pos[rd["id"]]
-                    lat += rng.uniform(-0.0003, 0.0003)
-                    lng += rng.uniform(-0.0003, 0.0003)
-                    rider_pos[rd["id"]] = [lat, lng]
-                    try:
-                        ping_client.post(
-                            f"/api/riders/{rd['id']}/location",
-                            headers={"Authorization": f"Bearer {rd['token']}"},
-                            json={"lat": lat, "lng": lng},
-                        )
-                    except Exception as exc:
-                        with err_lock:
-                            errors.append(f"ping:{exc}")
-                stop_pings.wait(5.0)
-
-    # Initial ping before orders become READY
-    for rd in riders:
-        lat, lng = rider_pos[rd["id"]]
-        client.post(
-            f"/api/riders/{rd['id']}/location",
-            headers={"Authorization": f"Bearer {rd['token']}"},
-            json={"lat": lat, "lng": lng},
+    async with httpx.AsyncClient(base_url=base_url, timeout=60.0, limits=limits) as client:
+        actors_res = await client.post(
+            "/api/eval/actors",
+            json={
+                "riders": num_riders,
+                "restaurants": 1,
+                "customers": max(1, min(20, num_orders)),
+                "near": {"lat": 12.9716, "lng": 77.5946},
+                "rider_capacity": 2,
+            },
         )
+        actors_res.raise_for_status()
+        actors = actors_res.json()
+        riders = actors["riders"]
+        rest = actors["restaurants"][0]
+        customers = actors["customers"]
 
-    ping_thread = threading.Thread(target=_ping_all_riders, daemon=True)
-    ping_thread.start()
+        rider_pos = {
+            rd["id"]: [12.9716 + rng.uniform(-0.01, 0.01), 77.5946 + rng.uniform(-0.01, 0.01)]
+            for rd in riders
+        }
 
-    ready_times: dict[str, float] = {}
-    assign_latencies: list[float] = []
-    order_assignments: dict[str, list[str]] = {}
-    rider_active_peak: Counter[str] = Counter()
-    delivered_orders: set[str] = set()
-    state_lock = threading.Lock()
+        stop_event = asyncio.Event()
+        errors: list[str] = []
+        ping_failures = 0
+        missed_pings = 0
+        payment_failures = 0
 
-    def _create_and_ready_order(idx: int) -> str | None:
-        cust = customers[idx % len(customers)]
-        idem = f"sim-{seed}-{idx}-{uuid.uuid4()}"
-        with httpx.Client(base_url=base_url, timeout=30.0) as oc:
+        ready_times: dict[str, float] = {}
+        assign_latencies: list[float] = []
+        order_assignments: dict[str, list[str]] = {}
+        rider_active_now: Counter[str] = Counter()
+        rider_active_peak: Counter[str] = Counter()
+        delivered_orders: set[str] = set()
+        created_orders: set[str] = set()
+
+        async def _ping_single_rider(rd: dict) -> None:
+            nonlocal ping_failures
+            lat, lng = rider_pos[rd["id"]]
+            lat += rng.uniform(-0.0003, 0.0003)
+            lng += rng.uniform(-0.0003, 0.0003)
+            rider_pos[rd["id"]] = [lat, lng]
             try:
-                res = oc.post(
+                async with sem:
+                    res = await client.post(
+                        f"/api/riders/{rd['id']}/location",
+                        headers={"Authorization": f"Bearer {rd['token']}"},
+                        json={"lat": lat, "lng": lng},
+                    )
+                if res.status_code != 200:
+                    ping_failures += 1
+                    errors.append(f"ping:{res.status_code}")
+            except Exception as exc:
+                ping_failures += 1
+                errors.append(f"ping:{exc}")
+
+        async def _location_scheduler() -> None:
+            nonlocal missed_pings
+            while not stop_event.is_set():
+                cycle_start = time.monotonic()
+                await asyncio.gather(*(_ping_single_rider(rd) for rd in riders))
+                elapsed_cycle = time.monotonic() - cycle_start
+                if elapsed_cycle > 5.0:
+                    missed_pings += len(riders)
+                sleep_for = max(0.0, 5.0 - elapsed_cycle)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=sleep_for)
+                except asyncio.TimeoutError:
+                    pass
+
+        async def _rider_poller(rd: dict) -> None:
+            while not stop_event.is_set():
+                if len(created_orders) == num_orders and len(delivered_orders) >= len(created_orders):
+                    return
+                try:
+                    async with sem:
+                        of_res = await client.get(
+                            f"/api/riders/{rd['id']}/offers",
+                            headers={"Authorization": f"Bearer {rd['token']}"},
+                        )
+                    if of_res.status_code == 200:
+                        for offer in of_res.json().get("offers", []):
+                            oid = offer["order_id"]
+                            async with sem:
+                                acp = await client.post(
+                                    f"/api/riders/{rd['id']}/offers/{offer['offer_id']}/accept",
+                                    headers={"Authorization": f"Bearer {rd['token']}"},
+                                )
+                            if acp.status_code == 200:
+                                now = time.monotonic()
+                                order_assignments.setdefault(oid, []).append(rd["id"])
+                                rider_active_now[rd["id"]] += 1
+                                if rider_active_now[rd["id"]] > rider_active_peak[rd["id"]]:
+                                    rider_active_peak[rd["id"]] = rider_active_now[rd["id"]]
+                                if oid in ready_times:
+                                    assign_latencies.append(now - ready_times[oid])
+
+                                pu = await _post_with_retry(
+                                    client,
+                                    sem,
+                                    f"/api/orders/{oid}/status",
+                                    headers={"Authorization": f"Bearer {rd['token']}"},
+                                    json_body={"status": "PICKED_UP"},
+                                )
+                                dl = await _post_with_retry(
+                                    client,
+                                    sem,
+                                    f"/api/orders/{oid}/status",
+                                    headers={"Authorization": f"Bearer {rd['token']}"},
+                                    json_body={"status": "DELIVERED"},
+                                )
+                                if pu.status_code == 200 and dl.status_code == 200:
+                                    async with sem:
+                                        chk = await client.get(
+                                            f"/api/orders/{oid}",
+                                            headers={"Authorization": f"Bearer {rd['token']}"},
+                                        )
+                                    if chk.status_code == 200 and chk.json().get("status") == "DELIVERED":
+                                        delivered_orders.add(oid)
+                                rider_active_now[rd["id"]] = max(0, rider_active_now[rd["id"]] - 1)
+                    elif of_res.status_code >= 500:
+                        errors.append(f"offers:{of_res.status_code}")
+                except Exception as exc:
+                    errors.append(f"rider:{exc}")
+                await asyncio.sleep(0.5)
+
+        # Initial ping + start location & rider polling tasks BEFORE creating orders
+        await asyncio.gather(*(_ping_single_rider(rd) for rd in riders))
+        loc_task = asyncio.create_task(_location_scheduler())
+        rider_tasks = [asyncio.create_task(_rider_poller(rd)) for rd in riders]
+
+        async def _create_and_ready_order(idx: int) -> None:
+            nonlocal payment_failures
+            cust = customers[idx % len(customers)]
+            idem = f"sim-{seed}-{idx}-{uuid.uuid4()}"
+            evt_id = f"sim-evt-{seed}-{idx}-{uuid.uuid4()}"
+            total = 150.0 + (idx % 50)
+            try:
+                res = await _post_with_retry(
+                    client,
+                    sem,
                     "/api/orders",
                     headers={"Authorization": f"Bearer {cust['token']}", "Idempotency-Key": idem},
-                    json={"restaurant_id": rest["id"], "total": 150.0 + (idx % 50)},
+                    json_body={"restaurant_id": rest["id"], "total": total},
                 )
                 res.raise_for_status()
                 oid = res.json()["id"]
+                created_orders.add(oid)
 
                 wb = json.dumps(
-                    {
-                        "id": f"sim-evt-{seed}-{idx}-{uuid.uuid4()}",
-                        "type": "payment.succeeded",
-                        "data": {"order_id": oid, "amount": 150.0 + (idx % 50)},
-                    }
+                    {"id": evt_id, "type": "payment.succeeded", "data": {"order_id": oid, "amount": total}}
                 ).encode("utf-8")
-                oc.post(
+                pw = await _post_with_retry(
+                    client,
+                    sem,
                     "/api/payments/webhook",
                     headers={"X-Signature": _sign_webhook(webhook_secret, wb), "Content-Type": "application/json"},
                     content=wb,
-                ).raise_for_status()
+                )
+                if pw.status_code != 200:
+                    payment_failures += 1
+                    errors.append(f"payment:{pw.status_code}")
+                    return
 
-                oc.post(
+                acc = await _post_with_retry(
+                    client,
+                    sem,
                     f"/api/orders/{oid}/status",
                     headers={"Authorization": f"Bearer {rest['token']}"},
-                    json={"status": "ACCEPTED"},
-                ).raise_for_status()
-                oc.post(
+                    json_body={"status": "ACCEPTED"},
+                )
+                acc.raise_for_status()
+                rdy = await _post_with_retry(
+                    client,
+                    sem,
                     f"/api/orders/{oid}/status",
                     headers={"Authorization": f"Bearer {rest['token']}"},
-                    json={"status": "READY"},
-                ).raise_for_status()
-
-                with state_lock:
-                    ready_times[oid] = time.monotonic()
-                return oid
+                    json_body={"status": "READY"},
+                )
+                rdy.raise_for_status()
+                ready_times[oid] = time.monotonic()
             except Exception as exc:
-                with err_lock:
-                    errors.append(f"order:{exc}")
-                return None
+                errors.append(f"order:{exc}")
 
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        created_ids = [oid for oid in pool.map(_create_and_ready_order, range(num_orders)) if oid]
+        await asyncio.gather(*(_create_and_ready_order(i) for i in range(num_orders)))
 
-    # Poll offers & deliver until all created orders are delivered or timeout
-    deadline = time.monotonic() + max(45.0, num_orders * 0.6)
+        # Wait until all created orders are delivered or timeout_s is reached
+        deadline = t_start + timeout_s
+        while time.monotonic() < deadline:
+            if len(delivered_orders) >= len(created_orders) and len(created_orders) > 0:
+                break
+            await asyncio.sleep(0.5)
 
-    def _rider_loop(rd: dict) -> None:
-        with httpx.Client(base_url=base_url, timeout=20.0) as rc:
-            while time.monotonic() < deadline:
-                with state_lock:
-                    if len(delivered_orders) >= len(created_ids):
-                        return
-                try:
-                    of_res = rc.get(
-                        f"/api/riders/{rd['id']}/offers",
-                        headers={"Authorization": f"Bearer {rd['token']}"},
-                    )
-                    if of_res.status_code != 200:
-                        time.sleep(0.5)
-                        continue
-                    offers = of_res.json().get("offers", [])
-                    for offer in offers:
-                        oid = offer["order_id"]
-                        acp = rc.post(
-                            f"/api/riders/{rd['id']}/offers/{offer['offer_id']}/accept",
-                            headers={"Authorization": f"Bearer {rd['token']}"},
-                        )
-                        if acp.status_code == 200:
-                            now = time.monotonic()
-                            with state_lock:
-                                order_assignments.setdefault(oid, []).append(rd["id"])
-                                rider_active_peak[rd["id"]] += 1
-                                if oid in ready_times:
-                                    assign_latencies.append(now - ready_times[oid])
-                            rc.post(
-                                f"/api/orders/{oid}/status",
-                                headers={"Authorization": f"Bearer {rd['token']}"},
-                                json={"status": "PICKED_UP"},
-                            )
-                            rc.post(
-                                f"/api/orders/{oid}/status",
-                                headers={"Authorization": f"Bearer {rd['token']}"},
-                                json={"status": "DELIVERED"},
-                            )
-                            with state_lock:
-                                delivered_orders.add(oid)
-                                rider_active_peak[rd["id"]] = max(0, rider_active_peak[rd["id"]] - 1)
-                except Exception as exc:
-                    with err_lock:
-                        errors.append(f"rider:{exc}")
-                time.sleep(0.5)
-
-    with ThreadPoolExecutor(max_workers=min(concurrency, len(riders))) as pool:
-        list(pool.map(_rider_loop, riders))
-
-    stop_pings.set()
-    ping_thread.join(timeout=2.0)
+        stop_event.set()
+        loc_task.cancel()
+        for rt in rider_tasks:
+            rt.cancel()
+        await asyncio.gather(loc_task, *rider_tasks, return_exceptions=True)
 
     elapsed = round(time.monotonic() - t_start, 2)
     duplicates = sum(1 for rids in order_assignments.values() if len(rids) > 1)
@@ -218,13 +276,17 @@ def run_simulation(
     return {
         "base_url": base_url,
         "orders_requested": num_orders,
-        "orders_created": len(created_ids),
+        "orders_created": len(created_orders),
         "riders": num_riders,
         "assigned_count": len(order_assignments),
         "delivered_count": len(delivered_orders),
-        "pending_count": len(created_ids) - len(delivered_orders),
+        "pending_count": len(created_orders) - len(delivered_orders),
+        "payment_failures": payment_failures,
+        "ping_failures": ping_failures,
+        "missed_pings": missed_pings,
         "duplicate_assignments": duplicates,
         "capacity_violations": cap_violations,
+        "max_rider_peak_capacity": max(rider_active_peak.values(), default=0),
         "assignment_latency_p50_s": _percentile(assign_latencies, 50),
         "assignment_latency_p95_s": _percentile(assign_latencies, 95),
         "elapsed_s": elapsed,
@@ -234,25 +296,29 @@ def run_simulation(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Tomato Live HTTP-only load & dispatch simulator")
+    parser = argparse.ArgumentParser(description="Tomato Live async HTTP-only load & dispatch simulator")
     parser.add_argument("--base-url", default="https://tomato-live-0nwy.onrender.com")
-    parser.add_argument("--orders", type=int, default=3)
-    parser.add_argument("--riders", type=int, default=2)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--orders", type=int, default=10)
+    parser.add_argument("--riders", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=43)
     parser.add_argument("--concurrency", type=int, default=10)
+    parser.add_argument("--timeout", type=float, default=180.0)
     args = parser.parse_args()
 
     secret = os.environ.get("PAYMENT_WEBHOOK_SECRET", "")
     if not secret:
         raise SystemExit("PAYMENT_WEBHOOK_SECRET env var is required")
 
-    result = run_simulation(
-        base_url=args.base_url.rstrip("/"),
-        num_orders=args.orders,
-        num_riders=args.riders,
-        seed=args.seed,
-        concurrency=args.concurrency,
-        webhook_secret=secret,
+    result = asyncio.run(
+        run_simulation(
+            base_url=args.base_url.rstrip("/"),
+            num_orders=args.orders,
+            num_riders=args.riders,
+            seed=args.seed,
+            concurrency=args.concurrency,
+            timeout_s=args.timeout,
+            webhook_secret=secret,
+        )
     )
     print(json.dumps(result, indent=2))
 
