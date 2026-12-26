@@ -51,6 +51,18 @@ Runs `alembic upgrade head`, supervises `app.workers.dispatch_worker` + `uvicorn
 
 ---
 
+## Live Deployment & Smoke Test
+- **Live URL:** `https://tomato-live-0nwy.onrender.com` (OpenAPI: `https://tomato-live-0nwy.onrender.com/docs`)
+- **Verified Black-Box E2E Flow (37.46s total):**
+  - `GET /health` → `200` (`{"status": "ok", "postgres": true, "redis": true}`), `GET /docs` → `200`
+  - `POST /api/eval/actors` → `200`
+  - `POST /api/orders` (`Idempotency-Key`) → `200` (`IDEM_MATCH: True`), cross-customer `GET /api/orders/:id` → `403`
+  - `POST /api/payments/webhook` (HMAC-SHA256) → `200` (`processed`)
+  - `POST /api/orders/:id/status` (`ACCEPTED` → `READY`) → `200`, `200`
+  - `POST /api/riders/:id/location` → `200`, background worker offer → `WORKER_OFFER_FOUND: True`, `POST /api/riders/:id/offers/:offerId/accept` → `200` (`ACCEPTED`)
+  - `GET /api/orders/:id/track` (SSE) → received 4 live events (`['READY', 'READY', 'PICKED_UP', 'DELIVERED']`)
+  - `POST /api/support/ask` → `200` (`mode: llm_tool_call`, `delay_classification: DELIVERED`)
+
 ## Feature Status & Test Results
 All 9 automated tests pass (`.\.venv\Scripts\python.exe -m pytest -v` → **9 passed in 30.73s**):
 - **M1:** JWT roles (`customer`, `restaurant`, `rider`, `admin`), Pydantic validation, consistent JSON error envelope, `/docs`.
