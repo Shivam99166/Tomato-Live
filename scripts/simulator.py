@@ -153,6 +153,8 @@ async def run_simulation(
                     if of_res.status_code == 200:
                         for offer in of_res.json().get("offers", []):
                             oid = offer["order_id"]
+                            if oid not in created_orders:
+                                continue
                             async with sem:
                                 acp = await client.post(
                                     f"/api/riders/{rd['id']}/offers/{offer['offer_id']}/accept",
@@ -242,6 +244,7 @@ async def run_simulation(
                     json_body={"status": "ACCEPTED"},
                 )
                 acc.raise_for_status()
+                ready_times[oid] = time.monotonic()
                 rdy = await _post_with_retry(
                     client,
                     sem,
@@ -250,7 +253,6 @@ async def run_simulation(
                     json_body={"status": "READY"},
                 )
                 rdy.raise_for_status()
-                ready_times[oid] = time.monotonic()
             except Exception as exc:
                 errors.append(f"order:{exc}")
 
