@@ -75,6 +75,18 @@ All 9 automated tests pass (`.\.venv\Scripts\python.exe -m pytest -v` → **9 pa
 
 ---
 
+## G2 HTTP-Only Simulator (`scripts/simulator.py`)
+Reproducible HTTP-only simulator using the real evaluator endpoints (`POST /api/eval/actors`, `POST /api/orders`, `POST /api/payments/webhook`, `POST /api/orders/:id/status`, `POST /api/riders/:id/location`, `GET /api/riders/:id/offers`, `POST /api/riders/:id/offers/:offerId/accept`):
+```powershell
+# Small smoke run (3 orders, 2 riders)
+.\.venv\Scripts\python.exe scripts/simulator.py --base-url https://tomato-live-0nwy.onrender.com --orders 3 --riders 2 --seed 42 --concurrency 3
+
+# Full 200-order / 100-rider run
+.\.venv\Scripts\python.exe scripts/simulator.py --base-url https://tomato-live-0nwy.onrender.com --orders 200 --riders 100 --seed 42 --concurrency 10
+```
+- **3/2 Smoke Run (Render):** `orders_created: 3`, `assigned_count: 3`, `delivered_count: 3`, `pending_count: 0`, `duplicate_assignments: 0`, `capacity_violations: 0`, `p50: 16.826s`, `p95: 26.093s`, `elapsed: 57.97s`, `errors: 0`.
+- **200/100 Run (Render Free Tier):** `orders_created: 199` (1 `502 Bad Gateway` on `/api/payments/webhook`), `assigned_count: 3`, `delivered_count: 3`, `pending_count: 196`, `duplicate_assignments: 0`, `capacity_violations: 0`, `p50: 460.551s`, `p95: 468.114s`, `elapsed: 814.99s` (single-process Render free tier + external DB/Redis RTT limits throughput under 200-order bursts).
+
 ## Limitations
 - `POST /api/support/ask` uses deterministic DB-grounded responses when `LLM_API_KEY` is not set.
 - Managed free-tier Redis/Valkey services have connection/command limits; `start.sh` uses 10s `BRPOP` and 10s expiry intervals to minimize idle commands.
